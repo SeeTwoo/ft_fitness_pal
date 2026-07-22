@@ -1,122 +1,166 @@
 import dearpygui.dearpygui as dpg
-import os
+import sqlite3
 
-# --- 1. CONFIGURATION & STATE ---
-# In a full app, these would be loaded from your SQLite DB
-state = {
+# --- DATABASE LOGIC ---
+DB_NAME = "macros.db"
+
+def init_db():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS settings (
+                    id INTEGER PRIMARY KEY,
+                    sex TEXT, age INTEGER, height REAL, weight REAL, 
+                    neat REAL, surplus REAL)''')
+    # Create a default profile if none exists
+    c.execute("SELECT COUNT(*) FROM settings")
+    if c.fetchone()[0] == 0:
+        c.execute("INSERT INTO settings VALUES (1, 'Male', 30, 175, 80, 1.2, 0)")
+    conn.commit()
+    conn.close()
+
+def load_settings_from_db():
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute("SELECT sex, age, height, weight, neat, surplus FROM settings WHERE id = 1")
+    row = c.fetchone()
+    conn.close()
+    return row
+
+def save_settings_to_db(sex, age, height, weight, neat, surplus):
+    conn = sqlite3.connect(DB_NAME)
+    c = conn.cursor()
+    c.execute('''UPDATE settings SET 
+                 sex=?, age=?, height=?, weight=?, neat=?, surplus=? 
+                 WHERE id = 1''', (sex, age, height, weight, neat, surplus))
+    conn.commit()
+    conn.close()
+
+# --- APP STATE & CALCULATION ---
+app_state = {
     "targets": {"cal": 2000, "pro": 150, "cho": 200, "fat": 70},
-    "eaten": {"cal": 500, "pro": 40, "cho": 50, "fat": 20} # Dummy data for visualization
+    "eaten": {"cal": 0, "pro": 0, "cho": 0, "fat": 0}
 }
 
-def calculate_mifflin(weight, height, age, gender, activity=1.2):
-    # Mifflin-St Jeor Formula
-    gender_offset = 5 if gender == "Male" else -161
-    bmr = (10 * weight) + (6.25 * height) - (5 * age) + gender_offset
-    tdee = bmr * activity
+def recalculate_targets():
+    # Load raw stats from DB
+    sex, age, height, weight, neat, surplus_pct = load_settings_from_db()
     
-    # Simple Macro Split: 30% Protein, 40% Carbs, 30% Fat
-    return {
-        "cal": tdee,
-        "pro": (tdee * 0.30) / 4,
-        "cho": (tdee * 0.40) / 4,
-        "fat": (tdee * 0.30) / 9
+    # 1. BMR (Mifflin-St Jeor)
+    offset = 5 if sex == "Male" else -161
+    bmr = (10 * weight) + (6.25 * height) - (5 * age) + offset
+    
+    # 2. TDEE (BMR * NEAT/Activity)
+    tdee = bmr * neat
+    
+    # 3. Final Goal (TDEE + Surplus/Deficit %)
+    # surplus_pct is e.g. 10 for 10% bulk, -20 for 20% cut
+    target_cal = tdee * (1 + (surplus_pct / 100))
+    
+    # 4. Split (Standard 30% P, 40% C, 30% F)
+    app_state["targets"] = {
+        "cal": target_cal,
+        "pro": (target_cal * 0.30) / 4,
+        "cho": (target_cal * 0.40) / 4,
+        "fat": (target_cal * 0.30) / 9
     }
 
-# --- 2. CALLBACKS ---
+# --- UI CALLBACKS ---
 
-def save_settings_callback():
-    # Get values from settings window
-    w = dpg.get_value("set_weight")
-    h = dpg.get_value("set_height")
-    a = dpg.get_value("set_age")
-    g = dpg.get_value("set_gender")
+def refresh_dashboard_ui():
+    recalculate_targets()
+    targets = app_state["targets"]
+    eaten = app_state["eaten"]
     
-    # Calculate new needs
-    new_targets = calculate_mifflin(w, h, a, g)
-    state["targets"] = new_targets
+    # Update bars
+    dpg.set_value("pb_cal", eaten["cal"] / targets["cal"])
+    dpg.set_value("pb_pro", eaten["pro"] / targets["pro"])
+    dpg.set_value("pb_cho", eaten["cho"] / targets["cho"])
+    dpg.set_value("pb_fat", eaten["fat"] / targets["fat"])
     
-    # Update Dashboard UI
-    refresh_dashboard()
-    
-    # Close settings window
+    # Update labels
+    dpg.set_value("lbl_cal", f"Calories: {int(eaten['cal'])} / {int(targets['cal'])} kcal")
+    dpg.set_value("lbl_pro", f"Protein: {int(eaten['pro'])}g / {int(targets['pro'])}g")
+    dpg.set_value("lbl_cho", f"Carbs: {int(eaten['cho'])}g / {int(targets['cho'])}g")
+    dpg.set_value("lbl_fat", f"Fat: {int(eaten['fat'])}g / {int(targets['fat'])}g")
+
+def on_save_settings():
+    save_settings_to_db(
+        dpg.get_value("set_sex"),
+        dpg.get_value("set_age"),
+        dpg.get_value("set_height"),
+        dpg.get_value("set_weight"),
+        dpg.get_value("set_neat"),
+        dpg.get_value("set_surplus")
+    )
+    refresh_dashboard_ui()
     dpg.configure_item("settings_window", show=False)
 
-def refresh_dashboard():
-    # Update progress bars (Current / Target)
-    # We use min(..., 1.0) to ensure the bar doesn't break if you overeat
-    dpg.set_value("pb_cal", state["eaten"]["cal"] / state["targets"]["cal"])
-    dpg.set_value("pb_pro", state["eaten"]["pro"] / state["targets"]["pro"])
-    dpg.set_value("pb_cho", state["eaten"]["cho"] / state["targets"]["cho"])
-    dpg.set_value("pb_fat", state["eaten"]["fat"] / state["targets"]["fat"])
-    
-    # Update text labels
-    dpg.set_value("lbl_cal", f"Calories: {int(state['eaten']['cal'])} / {int(state['targets']['cal'])} kcal")
-    dpg.set_value("lbl_pro", f"Protein: {int(state['eaten']['pro'])}g / {int(state['targets']['pro'])}g")
-    dpg.set_value("lbl_cho", f"Carbs: {int(state['eaten']['cho'])}g / {int(state['targets']['cho'])}g")
-    dpg.set_value("lbl_fat", f"Fat: {int(state['eaten']['fat'])}g / {int(state['targets']['fat'])}g")
+def on_discard_settings():
+    # Reload original values into the inputs
+    sex, age, height, weight, neat, surplus = load_settings_from_db()
+    dpg.set_value("set_sex", sex)
+    dpg.set_value("set_age", age)
+    dpg.set_value("set_height", height)
+    dpg.set_value("set_weight", weight)
+    dpg.set_value("set_neat", neat)
+    dpg.set_value("set_surplus", surplus)
+    dpg.configure_item("settings_window", show=False)
 
-# --- 3. UI SETUP ---
+# --- UI LAYOUT ---
+init_db()
 dpg.create_context()
 
-# FONT SETUP (Lilex)
-with dpg.font_registry():
-    # Adjust the path to where Lilex is on your system. 
-    # Usually: /usr/share/fonts/ or C:\Windows\Fonts\
-    try:
-        # Looking for Lilex-Regular.ttf - update path as needed
-        default_font = dpg.add_font("LilexNerdFontMono-Regular.ttf", 18) 
-        dpg.bind_font(default_font)
-    except:
-        print("Lilex font not found in local directory, using default.")
+# (Optional) Font Loading code here...
 
-# DASHBOARD WINDOW
-with dpg.window(label="Macro Dashboard", tag="main_window", no_close=True, no_collapse=True):
+with dpg.window(label="Macro Dashboard", tag="main_window"):
     dpg.add_text("Daily Progress", color=[100, 150, 255])
-    
-    # Calories
     dpg.add_text("Calories: --", tag="lbl_cal")
-    dpg.add_progress_bar(tag="pb_cal", width=-1, height=20)
+    dpg.add_progress_bar(tag="pb_cal", width=-1, height=30)
     
-    # Macros
     with dpg.group(horizontal=True):
-        with dpg.group(width=180):
-            dpg.add_text("Protein: --", tag="lbl_pro")
-            dpg.add_progress_bar(tag="pb_pro", height=15)
-            
-            dpg.add_text("Carbs: --", tag="lbl_cho")
-            dpg.add_progress_bar(tag="pb_cho", height=15)
-            
-            dpg.add_text("Fat: --", tag="lbl_fat")
-            dpg.add_progress_bar(tag="pb_fat", height=15)
+        with dpg.group(width=200):
+            dpg.add_text("Protein", tag="lbl_pro")
+            dpg.add_progress_bar(tag="pb_pro")
+            dpg.add_text("Carbs", tag="lbl_cho")
+            dpg.add_progress_bar(tag="pb_cho")
+            dpg.add_text("Fat", tag="lbl_fat")
+            dpg.add_progress_bar(tag="pb_fat")
 
     dpg.add_spacer(height=20)
-    
     with dpg.group(horizontal=True):
         dpg.add_button(label="EAT", width=100, height=40)
         dpg.add_button(label="ADD FOOD", width=100, height=40)
         dpg.add_button(label="SETTINGS", width=100, height=40, 
                        callback=lambda: dpg.configure_item("settings_window", show=True))
 
-# SETTINGS WINDOW (Hidden by default)
-with dpg.window(label="Settings", tag="settings_window", show=False, modal=True, width=300):
-    dpg.add_combo(["Male", "Female"], label="Gender", tag="set_gender", default_value="Male")
-    dpg.add_input_int(label="Age", tag="set_age", default_value=30)
-    dpg.add_input_float(label="Height (cm)", tag="set_height", default_value=175.0)
-    dpg.add_input_float(label="Weight (kg)", tag="set_weight", default_value=80.0)
-    
-    dpg.add_spacer(height=10)
-    dpg.add_button(label="SAVE & RECALCULATE", callback=save_settings_callback, width=-1)
+# SETTINGS WINDOW
+current_sex, current_age, current_h, current_w, current_neat, current_surp = load_settings_from_db()
 
-# --- 4. START APP ---
-dpg.create_viewport(title='MacroTracker v1.0', width=450, height=500)
+with dpg.window(label="User Settings", tag="settings_window", modal=True, show=False, width=350):
+    dpg.add_combo(["Male", "Female"], label="Sex", tag="set_sex", default_value=current_sex)
+    dpg.add_input_int(label="Age", tag="set_age", default_value=current_age)
+    dpg.add_input_float(label="Size (cm)", tag="set_height", default_value=current_h)
+    dpg.add_input_float(label="Weight (kg)", tag="set_weight", default_value=current_w)
+    
+    dpg.add_separator()
+    dpg.add_text("Activity & Goal")
+    dpg.add_combo([1.2, 1.375, 1.55, 1.725, 1.9], label="NEAT (Multiplier)", 
+                  tag="set_neat", default_value=current_neat)
+    dpg.add_input_float(label="Surplus/Deficit %", tag="set_surplus", default_value=current_surp)
+    dpg.add_text("Tip: Use -20 for cut, 0 for maintenance, 10 for bulk", color=[150, 150, 150])
+
+    dpg.add_spacer(height=10)
+    with dpg.group(horizontal=True):
+        dpg.add_button(label="SAVE", callback=on_save_settings, width=120)
+        dpg.add_button(label="DISCARD", callback=on_discard_settings, width=120)
+
+dpg.create_viewport(title='MacroTracker', width=500, height=600)
 dpg.setup_dearpygui()
 dpg.show_viewport()
-
-# Initialize the UI with default values
-refresh_dashboard()
-
-# Set Main Window as the Primary Window (fills the viewport)
 dpg.set_primary_window("main_window", True)
+
+# Initial refresh to show data on startup
+refresh_dashboard_ui()
 
 dpg.start_dearpygui()
 dpg.destroy_context()
